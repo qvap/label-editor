@@ -116,7 +116,7 @@ fn legacy_track_metadata_and_sparse_frames() -> Result<()> {
 }
 
 #[test]
-#[ignore = "Требуются python3, NumPy и FFmpeg; модели заменены тестовым детектором"]
+#[ignore = "Требуются python3, NumPy, OpenCV и FFmpeg; модели заменены тестовым детектором"]
 fn cli_video_with_test_detector() -> Result<()> {
     use std::process::Command;
     let dir = tempfile::tempdir()?;

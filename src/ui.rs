@@ -36,7 +36,6 @@ pub struct Ui {
     pub ruler: gtk::DrawingArea,
     pub tool: Cell<&'static str>,
     pub buttons: HashMap<&'static str, gtk::Button>,
-    pub model: gtk::Entry,
     pub models: gtk::DropDown,
     pub detector_classes: gtk::Entry,
     pub new_class: gtk::DropDown,
@@ -46,8 +45,11 @@ pub struct Ui {
     pub all: gtk::CheckButton,
     pub status: gtk::Label,
     pub progress: gtk::ProgressBar,
+    pub unload_timer: RefCell<Option<glib::SourceId>>,
+    pub engine: RefCell<label_editor::inference::EngineCache>,
     pub cancel: RefCell<Option<Arc<AtomicBool>>>,
-    pub presets: Vec<settings::Preset>,
+    pub presets: RefCell<Vec<settings::Preset>>,
+    monitor: Option<gio::FileMonitor>,
     props: gtk::Box,
     coords: [gtk::Entry; 4],
     label: gtk::DropDown,
@@ -196,13 +198,16 @@ impl Ui {
         let params = row();
         top.append(&params);
         params.append(&text("YOLO"));
+        let dir = label_editor::inference::models_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let monitor = gio::File::for_path(dir)
+            .monitor_directory(gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>)
+            .ok();
         let presets = settings::presets();
-        let model = field(&presets[2].path, 24);
         let names = presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
         let models = gtk::DropDown::from_strings(&names);
         models.set_selected(2);
         params.append(&models);
-        params.append(&model);
         let conf = spin(0., 1., 0.01, 0.10);
         let imgsz = spin(32., 16384., 32., 1280.);
         let detector_classes = field("bird", 12);
@@ -377,7 +382,6 @@ impl Ui {
             ruler,
             tool: Cell::new("tool.select"),
             buttons,
-            model,
             models,
             detector_classes,
             new_class,
@@ -387,8 +391,11 @@ impl Ui {
             all,
             status,
             progress,
+            unload_timer: RefCell::default(),
+            engine: RefCell::default(),
             cancel: RefCell::new(None),
-            presets,
+            presets: RefCell::new(presets),
+            monitor,
             props,
             coords,
             label,
@@ -440,20 +447,30 @@ impl Ui {
         let weak = Rc::downgrade(self);
         self.models.connect_selected_notify(move |c| {
             if let Some(ui) = weak.upgrade()
-                && let Some(p) = ui.presets.get(c.selected() as usize)
+                && let Ok(presets) = ui.presets.try_borrow()
+                && let Some(p) = presets.get(c.selected() as usize)
             {
-                ui.model.set_text(&p.path);
-                if let Some(v) = p.conf {
-                    ui.conf.set_value(v);
-                }
-                if let Some(s) = p.imgsz {
-                    ui.imgsz.set_value(s as f64);
-                }
-                if let Some(c) = &p.classes {
-                    ui.detector_classes.set_text(c);
-                }
+                p.apply(&ui.conf, &ui.imgsz, &ui.detector_classes);
             }
         });
+        if let Some(monitor) = &self.monitor {
+            let weak = Rc::downgrade(self);
+            monitor.connect_changed(move |_, _, _, _| {
+                let Some(ui) = weak.upgrade() else { return };
+                let next = settings::presets();
+                let mut presets = ui.presets.borrow_mut();
+                if *presets == next {
+                    return;
+                }
+                let current = &presets[ui.models.selected() as usize];
+                let index = next.iter().position(|p| p == current).unwrap_or(2);
+                let names = next.iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
+                // Suppress preset defaults while rebuilding the list.
+                ui.models.set_model(Some(&gtk::StringList::new(&names)));
+                ui.models.set_selected(index as u32);
+                *presets = next;
+            });
+        }
         let key = gtk::EventControllerKey::new();
         key.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
@@ -534,10 +551,10 @@ impl Ui {
         for (&id, b) in &self.buttons {
             b.set_tooltip_text(self.settings.borrow().tooltip(id).as_deref());
         }
-        self.models.set_tooltip_text(Some(
-            "Выбрать модель YOLO или сохранённый набор параметров.",
-        ));
-        self.model.set_tooltip_text(Some("Имя или путь к весам YOLO.\nСвои модели можно положить в ~/.config/label-editor/models/."));
+        self.models.set_tooltip_text(Some(&format!(
+            "Модель YOLO. Добавьте свои файлы .pt в {}",
+            label_editor::inference::models_dir().display()
+        )));
         self.conf.set_tooltip_text(Some("Порог уверенности детектора.\nЧем ниже порог, тем больше находок и ложных срабатываний."));
         self.imgsz.set_tooltip_text(Some("Разрешение обработки. Увеличьте для мелких объектов.\nПри большем разрешении обработка идёт медленнее."));
         self.detector_classes.set_tooltip_text(Some("Классы YOLO через запятую или all для всех классов.\nЭтот фильтр не меняет класс ручной разметки."));

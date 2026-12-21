@@ -1,6 +1,6 @@
 use crate::{
     formats::{self, Export},
-    inference::{Engine, Options},
+    inference::{EngineCache, Options},
     media::Decoder,
     model::*,
     tracker::{self, Tracker, Tracking},
@@ -42,6 +42,15 @@ impl Batch {
         out: &Path,
         progress: impl Fn(usize, usize) -> Result<()>,
     ) -> Result<Annotations> {
+        self.run_cached(m, out, progress, &mut EngineCache::default())
+    }
+    pub fn run_cached(
+        &self,
+        m: &Media,
+        out: &Path,
+        progress: impl Fn(usize, usize) -> Result<()>,
+        cache: &mut EngineCache,
+    ) -> Result<Annotations> {
         ensure!(
             self.overwrite || !out.exists() || fs::read_dir(out)?.next().is_none(),
             "Папка не пуста: {}",
@@ -53,7 +62,7 @@ impl Batch {
             t.stride > 0 && t.batch_size > 0 && opt.imgsz > 0,
             "Шаг, размер батча и imgsz должны быть положительными"
         );
-        let mut engine = Engine::detector(opt)?;
+        let engine = cache.detector(opt)?;
         let mut data = Annotations {
             classes: engine.classes.clone(),
             ..Default::default()
@@ -107,7 +116,12 @@ impl Batch {
                 images.push(img);
                 indices.push((i, std::mem::take(&mut cut)));
             }
-            if images.len() >= t.batch_size || i + 1 == m.frames || !m.video {
+            // Mixed shapes change Ultralytics rectangular padding and predictions.
+            let shape_change = !m.video
+                && m.images.get(i + 1).is_some_and(|next| {
+                    (next.width, next.height) != images.last().unwrap().dimensions()
+                });
+            if images.len() >= t.batch_size || i + 1 == m.frames || shape_change {
                 if images.is_empty() {
                     continue;
                 }
@@ -140,7 +154,6 @@ impl Batch {
                 images.clear();
             }
         }
-        drop(engine);
         drop(decoder);
         if m.video {
             data.tracks = tracker.finish(m.fps, t, &flow);

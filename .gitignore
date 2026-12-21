@@ -1,3 +1,4 @@
+/target/
 .venv/
 .venv-*/
 __pycache__/
@@ -14,3 +15,5 @@ runs/
 yolo26*.pt
 mobile_sam.pt
 sam2.1_*.pt
+
+/models/*.pt

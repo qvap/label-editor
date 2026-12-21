@@ -1,5 +1,5 @@
 use gtk::{gdk, glib, prelude::*};
-use label_editor::inference::MASKS;
+use label_editor::inference::{MASKS, models_dir};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, env, fs, path::PathBuf, rc::Rc};
 
@@ -42,9 +42,23 @@ const KEYS: &[(&str, &str, &str)] = &[
     ("app.help", "Справка", "f1"),
 ];
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct BatchSettings {
+    pub model: String,
+    pub classes: String,
+    pub conf: f64,
+    pub imgsz: u32,
+    pub stride: usize,
+    pub batch_size: usize,
+    pub background_filter: bool,
+    pub load: bool,
+    pub output: Option<(PathBuf, PathBuf)>,
+}
+
 type Bindings = BTreeMap<String, String>;
 #[derive(Clone)]
 pub struct Settings {
+    pub batch: Option<BatchSettings>,
     pub mask: String,
     pub device: String,
     bindings: Bindings,
@@ -129,6 +143,7 @@ impl Settings {
             }
         }
         Self {
+            batch: serde_json::from_value(v["batch"].clone()).ok(),
             mask: v["masks"]["model"]
                 .as_str()
                 .or(v["mask_model"].as_str())
@@ -142,14 +157,14 @@ impl Settings {
             bindings,
         }
     }
-    fn save(&self) -> anyhow::Result<()> {
+    pub fn save(&self) -> anyhow::Result<()> {
         let p = path();
         let dir = p.parent().unwrap();
         fs::create_dir_all(dir)?;
         let file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(
             &file,
-            &json!({"version":1,"masks":{"model":self.mask},"compute":{"device":self.device},"bindings":self.bindings}),
+            &json!({"version":1,"batch":self.batch,"masks":{"model":self.mask},"compute":{"device":self.device},"bindings":self.bindings}),
         )?;
         file.persist(p)?;
         Ok(())
@@ -221,7 +236,7 @@ impl Settings {
     }
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Preset {
     pub name: String,
@@ -231,6 +246,20 @@ pub struct Preset {
     pub conf: Option<f64>,
     pub imgsz: Option<u32>,
 }
+impl Preset {
+    pub fn apply(&self, conf: &gtk::SpinButton, size: &gtk::SpinButton, classes: &gtk::Entry) {
+        if let Some(v) = self.conf {
+            conf.set_value(v);
+        }
+        if let Some(v) = self.imgsz {
+            size.set_value(v as f64);
+        }
+        if let Some(v) = &self.classes {
+            classes.set_text(v);
+        }
+    }
+}
+
 pub fn presets() -> Vec<Preset> {
     let mut result: Vec<_> = ["n", "s", "m", "l", "x"]
         .into_iter()
@@ -238,7 +267,7 @@ pub fn presets() -> Vec<Preset> {
             let path = format!("yolo26{s}.pt");
             Preset {
                 name: path.clone(),
-                path,
+                path: models_dir().join(path).display().to_string(),
                 ..Default::default()
             }
         })
@@ -262,21 +291,31 @@ pub fn presets() -> Vec<Preset> {
             }
         }
     }
-    if let Ok(files) = fs::read_dir(config().join("models")) {
-        for file in files.flatten() {
-            let p = file.path();
-            if p.extension().is_some_and(|e| e == "pt")
-                && !result.iter().any(|m| std::path::Path::new(&m.path) == p)
-            {
-                result.push(Preset {
-                    name: file.file_name().to_string_lossy().into_owned(),
-                    path: p.display().to_string(),
-                    ..Default::default()
-                });
-            }
-        }
+    for dir in [models_dir(), config().join("models")] {
+        add_weights(&mut result, &dir);
     }
     result
+}
+
+fn add_weights(result: &mut Vec<Preset>, dir: &std::path::Path) {
+    let Ok(files) = fs::read_dir(dir) else { return };
+    let mut paths: Vec<_> = files.flatten().map(|f| f.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy();
+        if path.extension().is_some_and(|e| e == "pt")
+            && path.is_file()
+            && !MASKS.iter().any(|&(_, file)| file == name)
+            && !result.iter().any(|m| std::path::Path::new(&m.path) == path)
+        {
+            result.push(Preset {
+                name: name.into_owned(),
+                path: path.display().to_string(),
+                classes: Some("all".into()),
+                ..Default::default()
+            });
+        }
+    }
 }
 
 fn refresh(buttons: &[(String, gtk::Button)], bindings: &Bindings) {
@@ -460,10 +499,12 @@ pub fn show(
     done.add_css_class("suggested-action");
     body.append(&done);
     let win = dialog.downgrade();
+    let batch = s.batch.clone();
     done.connect_clicked(move |_| {
         let Some(win) = win.upgrade() else { return };
         if !help {
             let next = Settings {
+                batch: batch.clone(),
                 mask: masks[mask.selected() as usize].into(),
                 device: devices[device.selected() as usize].into(),
                 bindings: bindings.borrow().clone(),
@@ -480,4 +521,33 @@ pub fn show(
         win.close();
     });
     dialog.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detector_files() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for file in [
+            "z.pt",
+            "custom.pt",
+            "sam2.1_s.pt",
+            "mobile_sam.pt",
+            "notes.txt",
+        ] {
+            fs::write(tmp.path().join(file), [])?;
+        }
+        fs::create_dir(tmp.path().join("folder.pt"))?;
+        let mut presets = Vec::new();
+        add_weights(&mut presets, tmp.path());
+        add_weights(&mut presets, tmp.path());
+        assert_eq!(
+            presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["custom.pt", "z.pt"]
+        );
+        assert_eq!(presets[0].classes.as_deref(), Some("all"));
+        Ok(())
+    }
 }

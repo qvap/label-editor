@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use clap::Parser;
-use label_editor::{batch::Batch, media};
+use label_editor::{batch::Batch, inference::EngineCache, media};
 use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Parser)]
@@ -50,6 +50,7 @@ fn main() -> Result<()> {
     ensure!(!jobs.is_empty(), "Нет материала");
     let nested = jobs.len() > 1;
     let mut used = HashSet::new();
+    let mut cache = EngineCache::default();
     for m in jobs {
         let mut out = args.out.clone().unwrap_or_else(|| {
             if nested {
@@ -69,10 +70,15 @@ fn main() -> Result<()> {
             }
             out.push(name);
         }
-        let result = args.batch.run(&m, &out, |i, total| {
-            eprint!("\r{}: {i}/{total}", m.name());
-            Ok(())
-        })?;
+        let result = args.batch.run_cached(
+            &m,
+            &out,
+            |i, total| {
+                eprint!("\r{}: {i}/{total}", m.name());
+                Ok(())
+            },
+            &mut cache,
+        )?;
         println!("\n{}: {} объектов", out.display(), result.tracks.len());
     }
     Ok(())

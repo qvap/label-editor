@@ -12,6 +12,7 @@ def send(value):
 
 
 try:
+    import cv2
     import numpy as np
     import torch
     from ultralytics import SAM, YOLO
@@ -33,14 +34,13 @@ for line in stream:
         frames = []
         for w, h in args.pop('sizes'):
             rgb = np.frombuffer(stream.read(w*h*3), np.uint8).reshape(h, w, 3)
-            frames.append(rgb[:, :, ::-1].copy())
+            frames.append(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
         results = model.predict(frames[0] if op == 'mask' else frames, verbose=False, **args)
         if op == 'mask':
             masks = results[0].masks
             if masks is None or not len(masks):
                 send(None)
             else:
-                import cv2
                 mask = (masks.data[0].cpu().numpy() > 0.5).astype('uint8')
                 _, ids, stats, _ = cv2.connectedComponentsWithStats(mask)
                 x, y, r, b = args['bboxes'][0]

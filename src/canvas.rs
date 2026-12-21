@@ -566,6 +566,10 @@ mod tests {
             assert_eq!(d.pending, Some(3));
             assert_eq!(d.current.frame, 2);
             assert_eq!(d.pixbuf.as_ref().unwrap().0, 2);
+            assert_eq!(
+                d.current_pixels().unwrap()(),
+                label_editor::media::Decoder::new(&d.media).frame(2)?
+            );
         }
         wait(&ui);
         assert_eq!(ui.doc.borrow().as_ref().unwrap().current.frame, 3);

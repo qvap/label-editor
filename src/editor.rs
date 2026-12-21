@@ -111,6 +111,16 @@ impl Document {
         self.pending = Some(frame);
         let _ = self.requests.send(frame);
     }
+    // poll() creates a tightly packed RGB pixbuf. Copy its bytes on the worker thread.
+    pub fn current_pixels(&self) -> Option<impl Fn() -> image::RgbImage + use<>> {
+        let (frame, pixbuf) = self.pixbuf.as_ref()?;
+        if *frame != self.current.frame {
+            return None;
+        }
+        let bytes = pixbuf.read_pixel_bytes();
+        let (w, h) = (pixbuf.width() as u32, pixbuf.height() as u32);
+        Some(move || image::RgbImage::from_raw(w, h, bytes.to_vec()).unwrap())
+    }
     pub fn poll(&mut self) -> Result<bool> {
         while let Ok((index, times, result)) = self.results.try_recv() {
             if self.pending == Some(index) {

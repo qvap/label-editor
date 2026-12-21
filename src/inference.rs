@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     env,
     io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
 };
 
@@ -44,6 +45,85 @@ pub const MASKS: [(&str, &str); 5] = [
     ("SAM 2.1 Large", "sam2.1_l.pt"),
 ];
 
+pub fn models_dir() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if env::current_exe().is_ok_and(|exe| exe.starts_with(root.join("target"))) {
+        root.join("models")
+    } else {
+        PathBuf::from("models")
+    }
+}
+
+fn weights(model: &str) -> String {
+    let path = Path::new(model);
+    if path.parent() == Some(Path::new("")) && model.ends_with(".pt") && !path.is_file() {
+        models_dir().join(path).display().to_string()
+    } else {
+        model.to_owned()
+    }
+}
+
+// Keep at most one model resident, including when switching between YOLO and SAM.
+#[derive(Default)]
+pub struct EngineCache(Option<(ModelKey, Engine)>);
+
+#[derive(PartialEq)]
+struct ModelKey {
+    path: String,
+    modified: Option<std::time::SystemTime>,
+    device: String,
+    classes: Option<String>,
+}
+
+impl EngineCache {
+    fn get(
+        &mut self,
+        path: &str,
+        device: &str,
+        classes: Option<&str>,
+        load: impl FnOnce() -> Result<Engine>,
+    ) -> Result<&mut Engine> {
+        let path = weights(path);
+        let mut key = ModelKey {
+            modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            path,
+            device: device.into(),
+            classes: classes.map(str::to_owned),
+        };
+        let reuse = match &mut self.0 {
+            Some((old, engine)) if *old == key => engine.child.try_wait()?.is_none(),
+            _ => false,
+        };
+        if !reuse {
+            self.0 = None;
+            let engine = load()?;
+            // A first load can download the weights.
+            if key.modified.is_none() {
+                key.modified = std::fs::metadata(&key.path).and_then(|m| m.modified()).ok();
+            }
+            self.0 = Some((key, engine));
+        }
+        Ok(&mut self.0.as_mut().unwrap().1)
+    }
+    pub fn detector(&mut self, o: &Options) -> Result<&mut Engine> {
+        self.get(&o.model, &o.device, Some(&o.classes), || {
+            Engine::detector(o)
+        })
+    }
+    pub fn mask(&mut self, name: &str, device: &str) -> Result<&mut Engine> {
+        let path = mask_path(name)?;
+        self.get(path, device, None, || Engine::new(path, device, true))
+    }
+}
+
+fn mask_path(name: &str) -> Result<&'static str> {
+    Ok(MASKS
+        .iter()
+        .find(|m| m.0 == name)
+        .context("Неизвестная модель SAM")?
+        .1)
+}
+
 pub struct Engine {
     child: Child,
     reader: BufReader<ChildStdout>,
@@ -59,6 +139,10 @@ impl Drop for Engine {
 }
 impl Engine {
     fn new(model: &str, device: &str, sam: bool) -> Result<Self> {
+        let model = weights(model);
+        if Path::new(&model).parent() == Some(models_dir().as_path()) {
+            std::fs::create_dir_all(models_dir())?;
+        }
         let python = env::var_os("LABEL_EDITOR_PYTHON").unwrap_or_else(|| "python3".into());
         let mut child = Command::new(python)
             .args(["-u", "-c", include_str!("ultralytics_bridge.py")])
@@ -223,22 +307,16 @@ impl Engine {
             .unwrap();
         results.retain(|d| roi.contains(d.rect.center()));
         if results.is_empty() && self.device != "cpu" {
-            self.device = "cpu".into();
-            results = self.detect(&[img], o, o.conf)?.pop().unwrap();
+            let device = std::mem::replace(&mut self.device, "cpu".into());
+            let fallback = self.detect(&[img], o, o.conf);
+            self.device = device;
+            results = fallback?.pop().unwrap();
             results.retain(|d| roi.contains(d.rect.center()));
         }
         Ok(results)
     }
     pub fn mask(name: &str, device: &str) -> Result<Self> {
-        Self::new(
-            MASKS
-                .iter()
-                .find(|m| m.0 == name)
-                .context("Неизвестная модель SAM")?
-                .1,
-            device,
-            true,
-        )
+        Self::new(mask_path(name)?, device, true)
     }
     pub fn refine(&mut self, img: &RgbImage, rect: Rect) -> Result<Option<Rect>> {
         let pad = rect.width().max(rect.height()).ceil().max(32.) as u32;
@@ -267,5 +345,44 @@ impl Engine {
             })
             .max_by_key(|c| c.0)
             .map(|c| c.1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "Требуются Ultralytics, yolo26m.pt и sam2.1_s.pt"]
+    fn reuse_models() -> Result<()> {
+        let img = image::open("assets/preview.png")?.into_rgb8();
+        let mut opts = crate::batch::Batch::default().detector;
+        opts.device = "auto".into();
+        opts.classes = "all".into();
+        opts.imgsz = 320;
+        let mut cache = EngineCache::default();
+        let mut detect = || -> Result<_> {
+            let start = Instant::now();
+            let engine = cache.detector(&opts)?;
+            let found = engine.detect(std::slice::from_ref(&img), &opts, 0.2)?;
+            eprintln!("YOLO {} {:?}", engine.device, start.elapsed());
+            Ok((engine.child.id(), found))
+        };
+        let first = detect()?;
+        assert!(!first.1[0].is_empty());
+        assert_eq!(first, detect()?);
+
+        let mut refine = || -> Result<_> {
+            let start = Instant::now();
+            let engine = cache.mask("SAM 2.1 Small", "auto")?;
+            let result = engine.refine(&img, first.1[0][0].rect)?;
+            eprintln!("SAM {} {:?}", engine.device, start.elapsed());
+            Ok((engine.child.id(), result))
+        };
+        let mask = refine()?;
+        assert_ne!(first.0, mask.0);
+        assert_eq!(mask, refine()?);
+        Ok(())
     }
 }
